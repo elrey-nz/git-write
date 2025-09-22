@@ -302,6 +302,13 @@ def test_list_commits_no_commits(mock_list_commits):
 from gitwrite_api.routers.repository import get_current_active_user as actual_repo_auth_dependency
 from gitwrite_api.models import SaveFileRequest # For the /save endpoint tests
 from http import HTTPStatus # For status codes, optional
+from gitwrite_core.exceptions import (
+    RepositoryNotFoundError,
+    RepositoryEmptyError,
+    BranchAlreadyExistsError,
+    BranchNotFoundError,
+    GitWriteError
+)
 
 @patch('gitwrite_api.routers.repository.list_branches')
 def test_list_branches_unauthorized_explicit_override(mock_list_branches):
@@ -433,4 +440,250 @@ def test_api_save_file_not_authenticated():
 
     assert response.status_code == HTTPStatus.UNAUTHORIZED # 401
     assert response.json()["detail"] == "Not authenticated for save"
+    app.dependency_overrides = {} # Clear overrides
+
+
+# --- Tests for POST /repository/branches (Create Branch) ---
+
+@patch('gitwrite_api.routers.repository.create_and_switch_branch')
+def test_create_branch_success(mock_create_branch):
+    mock_create_branch.return_value = {
+        'status': 'success',
+        'branch_name': 'feature-branch',
+        'head_commit_oid': 'abc123def456'
+    }
+    app.dependency_overrides[actual_repo_auth_dependency] = mock_get_current_active_user
+
+    payload = {"branch_name": "feature-branch"}
+    response = client.post("/repository/branches", json=payload)
+
+    assert response.status_code == HTTPStatus.OK # 200
+    data = response.json()
+    assert data["status"] == "success"
+    assert data["branch_name"] == "feature-branch"
+    assert data["head_commit_oid"] == "abc123def456"
+    assert "Successfully created and switched to branch 'feature-branch'" in data["message"]
+
+    mock_create_branch.assert_called_once_with(
+        repo_path_str=MOCK_REPO_PATH,
+        branch_name="feature-branch"
+    )
+    app.dependency_overrides = {}
+
+@patch('gitwrite_api.routers.repository.create_and_switch_branch')
+def test_create_branch_already_exists(mock_create_branch):
+    mock_create_branch.side_effect = BranchAlreadyExistsError("Branch 'feature-branch' already exists.")
+    app.dependency_overrides[actual_repo_auth_dependency] = mock_get_current_active_user
+
+    payload = {"branch_name": "feature-branch"}
+    response = client.post("/repository/branches", json=payload)
+
+    assert response.status_code == HTTPStatus.CONFLICT # 409
+    data = response.json()
+    assert data["detail"] == "Branch 'feature-branch' already exists."
+    app.dependency_overrides = {}
+
+@patch('gitwrite_api.routers.repository.create_and_switch_branch')
+def test_create_branch_repository_not_found(mock_create_branch):
+    mock_create_branch.side_effect = RepositoryNotFoundError("Repository not found at or above '/path/to/user/repo'.")
+    app.dependency_overrides[actual_repo_auth_dependency] = mock_get_current_active_user
+
+    payload = {"branch_name": "feature-branch"}
+    response = client.post("/repository/branches", json=payload)
+
+    assert response.status_code == HTTPStatus.NOT_FOUND # 404
+    data = response.json()
+    assert data["detail"] == "Repository not found at or above '/path/to/user/repo'."
+    app.dependency_overrides = {}
+
+@patch('gitwrite_api.routers.repository.create_and_switch_branch')
+def test_create_branch_repository_empty(mock_create_branch):
+    mock_create_branch.side_effect = RepositoryEmptyError("Cannot create branch: HEAD is unborn. Commit changes first.")
+    app.dependency_overrides[actual_repo_auth_dependency] = mock_get_current_active_user
+
+    payload = {"branch_name": "feature-branch"}
+    response = client.post("/repository/branches", json=payload)
+
+    assert response.status_code == HTTPStatus.BAD_REQUEST # 400
+    data = response.json()
+    assert data["detail"] == "Cannot create branch: HEAD is unborn. Commit changes first."
+    app.dependency_overrides = {}
+
+@patch('gitwrite_api.routers.repository.create_and_switch_branch')
+def test_create_branch_git_error(mock_create_branch):
+    mock_create_branch.side_effect = GitWriteError("Git operation failed: checkout failed")
+    app.dependency_overrides[actual_repo_auth_dependency] = mock_get_current_active_user
+
+    payload = {"branch_name": "feature-branch"}
+    response = client.post("/repository/branches", json=payload)
+
+    assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR # 500
+    data = response.json()
+    assert data["detail"] == "Git operation failed: checkout failed"
+    app.dependency_overrides = {}
+
+def test_create_branch_invalid_request_payload():
+    app.dependency_overrides[actual_repo_auth_dependency] = mock_get_current_active_user
+    
+    # Missing 'branch_name'
+    invalid_payload = {}
+    response = client.post("/repository/branches", json=invalid_payload)
+
+    assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY # 422
+    data = response.json()
+    assert "detail" in data
+    assert any("branch_name" in error["loc"] for error in data["detail"])
+    app.dependency_overrides = {}
+
+
+# --- Tests for PUT /repository/branch (Switch Branch) ---
+
+@patch('gitwrite_api.routers.repository.switch_to_branch')
+def test_switch_branch_success(mock_switch_branch):
+    mock_switch_branch.return_value = {
+        'status': 'success',
+        'branch_name': 'develop',
+        'previous_branch_name': 'main',
+        'head_commit_oid': 'def456ghi789',
+        'is_detached': False
+    }
+    app.dependency_overrides[actual_repo_auth_dependency] = mock_get_current_active_user
+
+    payload = {"branch_name": "develop"}
+    response = client.put("/repository/branch", json=payload)
+
+    assert response.status_code == HTTPStatus.OK # 200
+    data = response.json()
+    assert data["status"] == "success"
+    assert data["branch_name"] == "develop"
+    assert data["previous_branch_name"] == "main"
+    assert data["head_commit_oid"] == "def456ghi789"
+    assert data["is_detached"] == False
+    assert "Successfully switched to branch 'develop'" in data["message"]
+
+    mock_switch_branch.assert_called_once_with(
+        repo_path_str=MOCK_REPO_PATH,
+        branch_name="develop"
+    )
+    app.dependency_overrides = {}
+
+@patch('gitwrite_api.routers.repository.switch_to_branch')
+def test_switch_branch_already_on_branch(mock_switch_branch):
+    mock_switch_branch.return_value = {
+        'status': 'already_on_branch',
+        'branch_name': 'main',
+        'head_commit_oid': 'abc123def456'
+    }
+    app.dependency_overrides[actual_repo_auth_dependency] = mock_get_current_active_user
+
+    payload = {"branch_name": "main"}
+    response = client.put("/repository/branch", json=payload)
+
+    assert response.status_code == HTTPStatus.OK # 200
+    data = response.json()
+    assert data["status"] == "already_on_branch"
+    assert data["branch_name"] == "main"
+    assert data["head_commit_oid"] == "abc123def456"
+    assert "Already on branch 'main'" in data["message"]
+    app.dependency_overrides = {}
+
+@patch('gitwrite_api.routers.repository.switch_to_branch')
+def test_switch_branch_not_found(mock_switch_branch):
+    mock_switch_branch.side_effect = BranchNotFoundError("Branch 'nonexistent' not found locally or on common remotes.")
+    app.dependency_overrides[actual_repo_auth_dependency] = mock_get_current_active_user
+
+    payload = {"branch_name": "nonexistent"}
+    response = client.put("/repository/branch", json=payload)
+
+    assert response.status_code == HTTPStatus.NOT_FOUND # 404
+    data = response.json()
+    assert data["detail"] == "Branch 'nonexistent' not found locally or on common remotes."
+    app.dependency_overrides = {}
+
+@patch('gitwrite_api.routers.repository.switch_to_branch')
+def test_switch_branch_repository_not_found(mock_switch_branch):
+    mock_switch_branch.side_effect = RepositoryNotFoundError("Repository not found at or above '/path/to/user/repo'.")
+    app.dependency_overrides[actual_repo_auth_dependency] = mock_get_current_active_user
+
+    payload = {"branch_name": "develop"}
+    response = client.put("/repository/branch", json=payload)
+
+    assert response.status_code == HTTPStatus.NOT_FOUND # 404
+    data = response.json()
+    assert data["detail"] == "Repository not found at or above '/path/to/user/repo'."
+    app.dependency_overrides = {}
+
+@patch('gitwrite_api.routers.repository.switch_to_branch')
+def test_switch_branch_repository_empty(mock_switch_branch):
+    mock_switch_branch.side_effect = RepositoryEmptyError("Cannot switch branch in an empty repository to non-existent branch 'develop'.")
+    app.dependency_overrides[actual_repo_auth_dependency] = mock_get_current_active_user
+
+    payload = {"branch_name": "develop"}
+    response = client.put("/repository/branch", json=payload)
+
+    assert response.status_code == HTTPStatus.BAD_REQUEST # 400
+    data = response.json()
+    assert data["detail"] == "Cannot switch branch in an empty repository to non-existent branch 'develop'."
+    app.dependency_overrides = {}
+
+@patch('gitwrite_api.routers.repository.switch_to_branch')
+def test_switch_branch_git_error(mock_switch_branch):
+    mock_switch_branch.side_effect = GitWriteError("Checkout failed: Your local changes to tracked files would be overwritten by checkout of 'develop'. Please commit your changes or stash them.")
+    app.dependency_overrides[actual_repo_auth_dependency] = mock_get_current_active_user
+
+    payload = {"branch_name": "develop"}
+    response = client.put("/repository/branch", json=payload)
+
+    assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR # 500
+    data = response.json()
+    assert "Checkout failed" in data["detail"]
+    app.dependency_overrides = {}
+
+def test_switch_branch_invalid_request_payload():
+    app.dependency_overrides[actual_repo_auth_dependency] = mock_get_current_active_user
+    
+    # Missing 'branch_name'
+    invalid_payload = {}
+    response = client.put("/repository/branch", json=invalid_payload)
+
+    assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY # 422
+    data = response.json()
+    assert "detail" in data
+    assert any("branch_name" in error["loc"] for error in data["detail"])
+    app.dependency_overrides = {}
+
+def test_switch_branch_not_authenticated():
+    # Ensure no auth override for this test
+    app.dependency_overrides = {}
+
+    # Temporarily override the actual_repo_auth_dependency to simulate raising 401
+    async def mock_raise_401_for_switch():
+        from fastapi import HTTPException
+        raise HTTPException(status_code=HTTPStatus.UNAUTHORIZED, detail="Not authenticated for switch")
+
+    app.dependency_overrides[actual_repo_auth_dependency] = mock_raise_401_for_switch
+
+    payload = {"branch_name": "develop"}
+    response = client.put("/repository/branch", json=payload)
+
+    assert response.status_code == HTTPStatus.UNAUTHORIZED # 401
+    assert response.json()["detail"] == "Not authenticated for switch"
+    app.dependency_overrides = {} # Clear overrides
+
+def test_create_branch_not_authenticated():
+    # Ensure no auth override for this test
+    app.dependency_overrides = {}
+
+    # Temporarily override the actual_repo_auth_dependency to simulate raising 401
+    async def mock_raise_401_for_create():
+        from fastapi import HTTPException
+        raise HTTPException(status_code=HTTPStatus.UNAUTHORIZED, detail="Not authenticated for create")
+
+    app.dependency_overrides[actual_repo_auth_dependency] = mock_raise_401_for_create
+
+    payload = {"branch_name": "feature-branch"}
+    response = client.post("/repository/branches", json=payload)
+
+    assert response.status_code == HTTPStatus.UNAUTHORIZED # 401
+    assert response.json()["detail"] == "Not authenticated for create"
     app.dependency_overrides = {} # Clear overrides

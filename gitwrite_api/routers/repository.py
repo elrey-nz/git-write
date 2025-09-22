@@ -8,6 +8,7 @@ PLACEHOLDER_REPO_PATH = "/path/to/user/repo"
 
 # Import core functions
 from gitwrite_core.repository import list_branches, list_tags, list_commits, save_and_commit_file
+from gitwrite_core.branching import create_and_switch_branch, switch_to_branch
 
 # Import security dependency (assuming path based on project structure)
 # Adjust the import path if your security module is located differently.
@@ -66,12 +67,32 @@ class CommitListResponse(BaseModel):
     commits: List[CommitDetail]
     message: str
 
+class CreateBranchRequest(BaseModel):
+    branch_name: str = Field(..., description="Name of the branch to create and switch to")
+
+class CreateBranchResponse(BaseModel):
+    status: str
+    branch_name: str
+    head_commit_oid: str
+    message: str
+
+class SwitchBranchRequest(BaseModel):
+    branch_name: str = Field(..., description="Name of the branch to switch to")
+
+class SwitchBranchResponse(BaseModel):
+    status: str
+    branch_name: str
+    previous_branch_name: Optional[str] = None
+    head_commit_oid: str
+    is_detached: Optional[bool] = None
+    message: str
+
 # --- Helper for error handling ---
 def handle_core_response(response: Dict[str, Any], success_status: str = "success") -> Dict[str, Any]:
     """
     Processes responses from core functions and raises HTTPExceptions for errors.
     """
-    if response["status"] == success_status or (success_status=="success" and response["status"] in ["no_tags", "empty_repo", "no_commits"]): # some non-error statuses
+    if response["status"] == success_status or (success_status=="success" and response["status"] in ["no_tags", "empty_repo", "no_commits", "already_on_branch"]): # some non-error statuses
         return response
     elif response["status"] == "not_found" or response["status"] == "empty_repo" and "branch" in response.get("message","").lower(): # branch not found in empty repo
         raise HTTPException(status_code=404, detail=response.get("message", "Resource not found."))
@@ -85,6 +106,31 @@ def handle_core_response(response: Dict[str, Any], success_status: str = "succes
         return response
     else: # Other non-success statuses from core
         raise HTTPException(status_code=400, detail=response.get("message", "Bad request or invalid operation."))
+
+def handle_branching_exception(e: Exception) -> None:
+    """
+    Handles exceptions from branching operations and raises appropriate HTTPExceptions.
+    """
+    from gitwrite_core.exceptions import (
+        RepositoryNotFoundError,
+        RepositoryEmptyError,
+        BranchAlreadyExistsError,
+        BranchNotFoundError,
+        GitWriteError
+    )
+    
+    if isinstance(e, RepositoryNotFoundError):
+        raise HTTPException(status_code=404, detail=str(e))
+    elif isinstance(e, RepositoryEmptyError):
+        raise HTTPException(status_code=400, detail=str(e))
+    elif isinstance(e, BranchAlreadyExistsError):
+        raise HTTPException(status_code=409, detail=str(e))
+    elif isinstance(e, BranchNotFoundError):
+        raise HTTPException(status_code=404, detail=str(e))
+    elif isinstance(e, GitWriteError):
+        raise HTTPException(status_code=500, detail=str(e))
+    else:
+        raise HTTPException(status_code=500, detail="An unexpected error occurred")
 
 
 # --- API Endpoints ---
@@ -192,6 +238,68 @@ async def api_save_file(
             status_code=status_code,
             detail=result.get('message', "An error occurred while saving the file.")
         )
+
+@router.post("/branches", response_model=CreateBranchResponse)
+async def api_create_branch(
+    create_request: CreateBranchRequest = Body(...),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    Creates a new branch from the current HEAD and switches to it.
+    Requires authentication.
+    """
+    repo_path = PLACEHOLDER_REPO_PATH
+    
+    try:
+        result = create_and_switch_branch(
+            repo_path_str=repo_path,
+            branch_name=create_request.branch_name
+        )
+        
+        return CreateBranchResponse(
+            status=result['status'],
+            branch_name=result['branch_name'],
+            head_commit_oid=result['head_commit_oid'],
+            message=f"Successfully created and switched to branch '{result['branch_name']}'"
+        )
+    
+    except Exception as e:
+        handle_branching_exception(e)
+
+@router.put("/branch", response_model=SwitchBranchResponse)
+async def api_switch_branch(
+    switch_request: SwitchBranchRequest = Body(...),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    Switches to an existing branch.
+    Requires authentication.
+    """
+    repo_path = PLACEHOLDER_REPO_PATH
+    
+    try:
+        result = switch_to_branch(
+            repo_path_str=repo_path,
+            branch_name=switch_request.branch_name
+        )
+        
+        # Handle different success statuses
+        if result['status'] == 'already_on_branch':
+            message = f"Already on branch '{result['branch_name']}'"
+        else:
+            message = f"Successfully switched to branch '{result['branch_name']}'"
+        
+        return SwitchBranchResponse(
+            status=result['status'],
+            branch_name=result['branch_name'],
+            previous_branch_name=result.get('previous_branch_name'),
+            head_commit_oid=result['head_commit_oid'],
+            is_detached=result.get('is_detached'),
+            message=message
+        )
+    
+    except Exception as e:
+        handle_branching_exception(e)
 
 # Example of how to include this router in your main FastAPI application:
 # from fastapi import FastAPI
